@@ -5,6 +5,10 @@ on:
   schedule:
     - cron: "*/5 * * * *"
 
+concurrency:
+  group: tibo-reset-poll
+  cancel-in-progress: false
+
 permissions:
   contents: write  # 用于回写 src/sent_tweets.json
 
@@ -25,10 +29,6 @@ jobs:
 
       - name: Run poll
         env:
-          TWITTER_USERNAME: ${{ secrets.TWITTER_USERNAME }}
-          TWITTER_USER_ID: ${{ secrets.TWITTER_USER_ID }}
-          TWITTER_AUTH_TOKEN: ${{ secrets.TWITTER_AUTH_TOKEN }}
-          TWITTER_CT0: ${{ secrets.TWITTER_CT0 }}
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
         run: python src/main.py
