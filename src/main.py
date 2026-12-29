@@ -1,22 +1,63 @@
-"""监控 Tibo 的 X 时间线，命中 reset 后推送飞书和微信。"""
+"""从公开数据源读取 Tibo 的 Codex 重置公告，推送飞书和微信。"""
 
 import os
 import sys
 import traceback
-from email.utils import parsedate_to_datetime
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
 
+import requests
 from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 from deduper import filter_new, load_sent, save_sent
 from feishu_pusher import push as feishu_push
-from twscrape_client import fetch_tweets
 from wechat_pusher import push as wechat_push
 
 
 SENT_FILE = Path(__file__).parent / "sent_tweets.json"
+
+
+RESET_FEED_URL = "https://tokenusage.dev/api/resets"
+RESET_FEED_SOURCE = "https://tokenusage.dev/resets"
+RESET_FEED_BASELINE = "tokenusage.dev:reset-feed-initialized"
+RESET_TYPES = {
+    "automatic": "自动重置",
+    "banked": "可手动使用的重置次数",
+    "both": "自动重置与可手动使用的重置次数",
+}
+
+
+def fetch_reset_announcements() -> list[dict]:
+    response = requests.get(RESET_FEED_URL, timeout=20)
+    response.raise_for_status()
+    feed = response.json()
+    if not isinstance(feed.get("resets"), list):
+        raise RuntimeError("公开数据源未返回 Codex 重置公告列表")
+
+    print(f"  数据源最近成功检查 X 的时间：{feed.get('lastPolledAt') or '未知'}")
+    announcements = []
+    seen = set()
+    for item in feed["resets"]:
+        status_id = item["postId"]
+        if not isinstance(status_id, str) or not status_id.isascii() or not status_id.isdecimal():
+            raise ValueError("公开数据源返回了无效的 X 帖子 ID")
+        if status_id in seen:
+            continue
+        seen.add(status_id)
+        published = datetime.fromisoformat(item["postedAt"])
+        reset_type = RESET_TYPES.get(item.get("resetType"), "类型未标注")
+        announcements.append({
+            "id": f"https://twitter.com/thsottiaux/status/{status_id}",
+            "status_id": status_id,
+            "summary": f"Tibo 发布了 Codex reset 相关公告（{reset_type}）。",
+            "link": f"https://x.com/thsottiaux/status/{status_id}",
+            "published": format_datetime(published),
+            "posted_at": published,
+        })
+    return sorted(announcements, key=lambda tweet: tweet["posted_at"], reverse=True)
 
 
 def contains_reset(tweet: dict) -> bool:
@@ -27,8 +68,6 @@ def format_time(pub_date: str) -> str:
     if not pub_date:
         return "未知时间"
     try:
-        from datetime import timedelta, timezone
-
         cst = parsedate_to_datetime(pub_date).astimezone(
             timezone(timedelta(hours=8))
         )
@@ -40,24 +79,26 @@ def format_time(pub_date: str) -> str:
 def main() -> None:
     load_dotenv()
 
-    username = os.getenv("TWITTER_USERNAME") or "thsottiaux"
-    user_id = os.getenv("TWITTER_USER_ID") or "1953337039510003712"
-    auth_token = os.getenv("TWITTER_AUTH_TOKEN", "")
-    ct0 = os.getenv("TWITTER_CT0", "")
     feishu_webhook = os.getenv("FEISHU_WEBHOOK_URL", "")
     serverchan_key = os.getenv("SERVERCHAN_KEY", "")
 
-    if not auth_token or not ct0:
-        raise RuntimeError("TWITTER_AUTH_TOKEN 和 TWITTER_CT0 必须配置")
     if not feishu_webhook and not serverchan_key:
         raise RuntimeError("至少配置 FEISHU_WEBHOOK_URL 或 SERVERCHAN_KEY")
 
-    print(f"[1/4] 通过 twscrape 拉取 @{username} 的 Tweets & Replies...")
-    tweets = fetch_tweets(auth_token, ct0, username, user_id)
+    print("[1/4] 读取 Tibo 的 Codex 重置公告（tokenusage.dev）...")
+    tweets = fetch_reset_announcements()
     print(f"  拉到 {len(tweets)} 条")
     print("  帖子 IDs: " + ", ".join(tweet["status_id"] for tweet in tweets))
 
     sent_ids = load_sent(str(SENT_FILE))
+    if RESET_FEED_BASELINE not in sent_ids and tweets:
+        # 首次启动保留最近 24 小时内的一条公告，避免批量推送历史记录。
+        latest = tweets[0]
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        history = tweets[1:] if latest["posted_at"] >= cutoff else tweets
+        sent_ids.update(tweet["id"] for tweet in history)
+        sent_ids.add(RESET_FEED_BASELINE)
+        print(f"  首次读取，跳过 {len(history)} 条历史公告")
     new_tweets = filter_new(tweets, sent_ids)
     print(f"[2/4] 去重后新帖子 {len(new_tweets)} 条")
 
@@ -71,7 +112,7 @@ def main() -> None:
             title = "Tibo Codex Reset 信号"
             content = (
                 f"发布时间：{format_time(tweet.get('published', ''))}\n\n"
-                f"推文原文：\n{tweet.get('summary', '')}"
+                f"{tweet['summary']}\n\n数据来源：{RESET_FEED_SOURCE}"
             )
             if feishu_webhook:
                 ok = feishu_push(feishu_webhook, title, content, tweet["link"])
