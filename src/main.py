@@ -60,6 +60,33 @@ def fetch_reset_announcements() -> list[dict]:
     return sorted(announcements, key=lambda tweet: tweet["posted_at"], reverse=True)
 
 
+def fetch_post_body(status_id: str) -> tuple[str, str]:
+    """按原帖 ID 获取简体中文译文，服务不可用时保留重置提醒。"""
+    try:
+        response = requests.get(
+            f"https://api.fxtwitter.com/2/status/{status_id}",
+            params={"lang": "zh-cn"},
+            headers={"User-Agent": "codex_reset_reminder/1.0 (+https://github.com/858767375/codex_reset_reminder)"},
+            timeout=8,
+        )
+        response.raise_for_status()
+        post = response.json()["status"]
+        if post["id"] != status_id or post["author"]["id"] != "1953337039510003712":
+            raise ValueError("帖子 ID 或作者不匹配")
+    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+        print(f"  [WARN] 帖子 {status_id} 正文暂不可用：{type(exc).__name__}")
+        return "帖子正文", "暂未取得帖子正文。"
+
+    translation = (post.get("translation") or {}).get("text")
+    if isinstance(translation, str) and translation.strip():
+        return "帖子中文译文（FxEmbed）", translation.strip()
+    original = post.get("text")
+    if isinstance(original, str) and original.strip():
+        label = "帖子正文" if post.get("lang", "") in ("zh", "zh-cn", "zh-tw") else "帖子原文（暂无中文译文）"
+        return label, original.strip()
+    return "帖子正文", "暂未取得帖子正文。"
+
+
 def contains_reset(tweet: dict) -> bool:
     return "reset" in tweet.get("summary", "").lower()
 
@@ -110,8 +137,10 @@ def main() -> None:
 
         if should_push:
             title = "Tibo Codex Reset 信号"
+            body_label, post_body = fetch_post_body(tweet["status_id"])
             content = (
                 f"发布时间：{format_time(tweet.get('published', ''))}\n\n"
+                f"{body_label}\n\n{post_body}\n\n"
                 f"{tweet['summary']}\n\n数据来源：{RESET_FEED_SOURCE}"
             )
             if feishu_webhook:
