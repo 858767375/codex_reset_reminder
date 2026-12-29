@@ -1,8 +1,9 @@
 name: Poll Tibo Reset
 
 on:
-  # 暂停自动运行；找到合适服务器后恢复 push/schedule 触发即可。
-  workflow_dispatch:  # 保留手动入口，便于迁移完成后验证
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
 
 permissions:
   contents: write  # 用于回写 src/sent_tweets.json
