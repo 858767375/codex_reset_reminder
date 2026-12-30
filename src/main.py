@@ -1,4 +1,4 @@
-"""监控 Tibo 的公开 X 动态，并将译文推送到微信或飞书。"""
+"""监控 Tibo 发布的 X 主帖和引用帖，并推送译文。"""
 
 import json
 import os
@@ -24,6 +24,7 @@ SENT_FILE = Path(__file__).parent / "sent_tweets.json"
 BEIJING = timezone(timedelta(hours=8))
 MAX_PAGES = 8
 POSTS_PER_NOTIFICATION = 8
+POST_KINDS = {"发帖", "引用"}
 
 
 def contains_reset(tweet: dict) -> bool:
@@ -31,10 +32,12 @@ def contains_reset(tweet: dict) -> bool:
 
 
 def read_timeline_page(cursor: str | None) -> dict:
-    params = {"count": 100, "with_replies": 1}
+    params = {"count": 20}
     if cursor:
         params["cursor"] = cursor
     for handle in ("thsottiaux", f"id:{TIBO_ID}"):
+        if handle != "thsottiaux":
+            params["with_replies"] = 1
         try:
             result = requests.get(
                 f"{FX_API}/profile/{handle}/statuses", params=params,
@@ -51,7 +54,7 @@ def read_timeline_page(cursor: str | None) -> dict:
             print(f"[WARN] 时间线首次请求失败，重试一次：{exc}", flush=True)
 
 
-def read_backup_timeline() -> tuple[dict, list, bool, dict]:
+def read_backup_timeline(start_id: int, known: set[str]) -> tuple[dict, list, bool, dict]:
     response = requests.get(PUBLIC_TIMELINE_BACKUP, headers=HEADERS, timeout=15)
     response.raise_for_status()
     feed = response.json()
@@ -65,39 +68,46 @@ def read_backup_timeline() -> tuple[dict, list, bool, dict]:
         if not isinstance(status_id, str) or not status_id.isascii() or not status_id.isdecimal() or item.get("url") != url:
             continue
         key = f"https://twitter.com/thsottiaux/status/{status_id}"
-        activities[key] = {
-            "key": key, "id": status_id, "kind": "回复" if item.get("is_reply") else "公开动态",
-            "author_id": TIBO_ID, "published": int(datetime.fromisoformat(item["at"]).timestamp()),
-            "source": "codex-reset.com",
-        }
-        originals[key] = item.get("text") or ""
-    if not activities:
-        raise ValueError("备用时间线没有返回 Tibo 的公开动态")
+        text = item.get("text") or ""
+        if item.get("is_reply") is True or text.startswith("RT @") or key in activities:
+            continue
+        if item.get("is_reply") is False:
+            activity = {
+                "key": key, "id": status_id, "kind": "发帖", "author_id": TIBO_ID,
+                "published": int(datetime.fromisoformat(item["at"]).timestamp()),
+            }
+        elif int(status_id) > start_id and key not in known:
+            # 普通动态的摘要没有回复标记，必须核对原帖元数据。
+            try:
+                activity = activity_from_post(read_status(status_id))
+            except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+                print(f"[WARN] 未能确认帖子 {status_id} 是否为主帖：{type(exc).__name__}")
+                continue
+        else:
+            continue
+        if activity is None or activity["id"] != status_id:
+            continue
+        activities[key] = {**activity, "source": "codex-reset.com"}
+        originals[key] = text
     print("[WARN] 使用 Codex Reset 备用数据，覆盖有限，保留主时间线检查位置。")
     return activities, [], False, originals
 
 
 def activity_from_post(post: dict) -> dict | None:
     author = post.get("author") or {}
-    reposted_by = post.get("reposted_by") or {}
     status_id = post.get("id", "")
     if not isinstance(status_id, str) or not status_id.isascii() or not status_id.isdecimal():
         return None
-    if reposted_by.get("id") == TIBO_ID:
-        kind = "转发"
-        key = f"repost:{status_id}"
-    elif author.get("id") == TIBO_ID and not reposted_by:
-        kind = "引用" if post.get("quote") else "回复" if post.get("replying_to") else "发帖"
-        key = f"https://twitter.com/thsottiaux/status/{status_id}"
-    else:
+    if author.get("id") != TIBO_ID or post.get("reposted_by") or post.get("replying_to") or post.get("replying_to_status"):
         return None
     return {
-        "key": key, "id": status_id, "kind": kind, "author_id": author.get("id"),
+        "key": f"https://twitter.com/thsottiaux/status/{status_id}",
+        "id": status_id, "kind": "引用" if post.get("quote") else "发帖", "author_id": TIBO_ID,
         "published": post["created_timestamp"],
     }
 
 
-def read_timeline(previous_head: set[str]) -> tuple[dict, list, bool, dict]:
+def read_timeline(previous_head: set[str], start_id: int, known: set[str]) -> tuple[dict, list, bool, dict]:
     activities = {}
     originals = {}
     cursors = set()
@@ -108,7 +118,7 @@ def read_timeline(previous_head: set[str]) -> tuple[dict, list, bool, dict]:
             page = read_timeline_page(cursor)
         except (requests.RequestException, ValueError):
             if not activities:
-                return read_backup_timeline()
+                return read_backup_timeline(start_id, known)
             print("[WARN] 时间线翻页失败，保留上一轮检查位置，稍后再补查。")
             return activities, head, False, originals
         current = set()
@@ -131,16 +141,20 @@ def read_timeline(previous_head: set[str]) -> tuple[dict, list, bool, dict]:
     return activities, head, False, originals
 
 
+def read_status(status_id: str, translate: bool = False) -> dict:
+    response = requests.get(
+        f"{FX_API}/status/{status_id}", params={"lang": "zh-cn"} if translate else {},
+        headers=HEADERS, timeout=8,
+    )
+    response.raise_for_status()
+    return response.json()["status"]
+
+
 def fetch_post_body(activity: dict, fallback: str) -> tuple[str, str, bool]:
     status_id = activity["id"]
     try:
-        response = requests.get(
-            f"{FX_API}/status/{status_id}", params={"lang": "zh-cn"},
-            headers=HEADERS, timeout=8,
-        )
-        response.raise_for_status()
-        post = response.json()["status"]
-        if post["id"] != status_id or post["author"]["id"] != activity["author_id"]:
+        post = read_status(status_id, translate=True)
+        if post["id"] != status_id or post["author"]["id"] != TIBO_ID:
             raise ValueError("帖子 ID 或作者不匹配")
     except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
         print(f"[WARN] 帖子 {status_id} 的中文译文暂不可用：{type(exc).__name__}")
@@ -162,11 +176,10 @@ def format_notification(batch: list[dict], originals: dict) -> str:
         kind = activity["kind"]
         label, body, mentions_reset = fetch_post_body(activity, originals.get(activity["key"], ""))
         published = datetime.fromtimestamp(activity["published"], BEIJING).strftime("%Y-%m-%d %H:%M")
-        time_label = "原帖时间" if kind == "转发" else "发布时间"
         hint = " · 提到 reset" if mentions_reset else ""
         link = f"https://x.com/i/status/{status_id}"
         sections.append(
-            f"**{kind}{hint}** · {time_label} {published}（北京时间）\n\n"
+            f"**{kind}{hint}** · 发布时间 {published}（北京时间）\n\n"
             f"{label}\n\n{escape(body, quote=False)}\n\n[原帖]({link})"
         )
     sources = "[FxEmbed](https://fxembed.com/)"
@@ -186,26 +199,26 @@ def main() -> None:
     state = json.loads(old)
     seen = set(state.get("sent_ids", []))
     timeline = state.get("timeline")
-    activities, head, complete, originals = read_timeline(set(timeline["head"]) if timeline else set())
-    print(f"读取到 Tibo 的公开动态 {len(activities)} 条")
+    start_id = int(timeline["start_id"]) if timeline else 0
+    activities, head, complete, originals = read_timeline(
+        set(timeline["head"]) if timeline else set(), start_id, seen,
+    )
+    print(f"读取到 Tibo 的公开主帖和引用帖 {len(activities)} 条")
     if timeline is None:
-        authored = [int(item["id"]) for item in activities.values() if item["kind"] != "转发"]
-        if not authored:
+        if not activities:
             raise RuntimeError("时间线中没有可建立起点的 Tibo 帖子")
-        timeline = {"head": head, "start_id": str(max(authored)), "pending": []}
+        start_id = max(int(item["id"]) for item in activities.values())
+        timeline = {"head": head, "start_id": str(start_id), "pending": []}
         seen.update(activities)
         print("已记录当前时间线为起点，已有历史动态不会补发。")
-    elif not timeline["head"] and head:
-        # 备用数据没有转发记录。首次读到主时间线时，建立转发的去重起点。
-        seen.update(activity["key"] for activity in activities.values() if activity["kind"] == "转发")
 
-    pending = timeline["pending"]
+    pending = [activity for activity in timeline["pending"] if activity["kind"] in POST_KINDS]
+    timeline["pending"] = pending
     queued = {activity["key"] for activity in pending}
-    start_id = int(timeline["start_id"])
     new = [
         activity for activity in activities.values()
         if activity["key"] not in seen and activity["key"] not in queued
-        and (activity["kind"] == "转发" or int(activity["id"]) > start_id)
+        and int(activity["id"]) > start_id
     ]
     pending.extend(sorted(new, key=lambda activity: activity["published"]))
     print(f"新发现 {len(new)} 条，待发 {len(pending)} 条")
