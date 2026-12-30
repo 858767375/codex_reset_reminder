@@ -1,10 +1,10 @@
-"""从公开数据源读取 Tibo 的 Codex 重置公告，推送飞书和微信。"""
+"""监控 Tibo 的公开 X 动态，并将译文推送到微信或飞书。"""
 
+import json
 import os
 import sys
-import traceback
 from datetime import datetime, timedelta, timezone
-from email.utils import format_datetime, parsedate_to_datetime
+from html import escape
 from pathlib import Path
 
 import requests
@@ -12,164 +12,195 @@ from dotenv import load_dotenv
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from deduper import filter_new, load_sent, save_sent
 from feishu_pusher import push as feishu_push
 from wechat_pusher import push as wechat_push
 
 
+TIBO_ID = "1953337039510003712"
+FX_API = "https://api.fxtwitter.com/2"
+HEADERS = {"User-Agent": "codex_reset_reminder/1.0 (+https://github.com/858767375/codex_reset_reminder)"}
 SENT_FILE = Path(__file__).parent / "sent_tweets.json"
-
-
-RESET_FEED_URL = "https://tokenusage.dev/api/resets"
-RESET_FEED_SOURCE = "https://tokenusage.dev/resets"
-RESET_FEED_BASELINE = "tokenusage.dev:reset-feed-initialized"
-RESET_TYPES = {
-    "automatic": "自动重置",
-    "banked": "可手动使用的重置次数",
-    "both": "自动重置与可手动使用的重置次数",
-}
-
-
-def fetch_reset_announcements() -> list[dict]:
-    response = requests.get(RESET_FEED_URL, timeout=20)
-    response.raise_for_status()
-    feed = response.json()
-    if not isinstance(feed.get("resets"), list):
-        raise RuntimeError("公开数据源未返回 Codex 重置公告列表")
-
-    print(f"  数据源最近成功检查 X 的时间：{feed.get('lastPolledAt') or '未知'}")
-    announcements = []
-    seen = set()
-    for item in feed["resets"]:
-        status_id = item["postId"]
-        if not isinstance(status_id, str) or not status_id.isascii() or not status_id.isdecimal():
-            raise ValueError("公开数据源返回了无效的 X 帖子 ID")
-        if status_id in seen:
-            continue
-        seen.add(status_id)
-        published = datetime.fromisoformat(item["postedAt"])
-        reset_type = RESET_TYPES.get(item.get("resetType"), "类型未标注")
-        announcements.append({
-            "id": f"https://twitter.com/thsottiaux/status/{status_id}",
-            "status_id": status_id,
-            "summary": f"Tibo 发布了 Codex reset 相关公告（{reset_type}）。",
-            "link": f"https://x.com/thsottiaux/status/{status_id}",
-            "published": format_datetime(published),
-            "posted_at": published,
-        })
-    return sorted(announcements, key=lambda tweet: tweet["posted_at"], reverse=True)
-
-
-def fetch_post_body(status_id: str) -> tuple[str, str]:
-    """按原帖 ID 获取简体中文译文，服务不可用时保留重置提醒。"""
-    try:
-        response = requests.get(
-            f"https://api.fxtwitter.com/2/status/{status_id}",
-            params={"lang": "zh-cn"},
-            headers={"User-Agent": "codex_reset_reminder/1.0 (+https://github.com/858767375/codex_reset_reminder)"},
-            timeout=8,
-        )
-        response.raise_for_status()
-        post = response.json()["status"]
-        if post["id"] != status_id or post["author"]["id"] != "1953337039510003712":
-            raise ValueError("帖子 ID 或作者不匹配")
-    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
-        print(f"  [WARN] 帖子 {status_id} 正文暂不可用：{type(exc).__name__}")
-        return "帖子正文", "暂未取得帖子正文。"
-
-    translation = (post.get("translation") or {}).get("text")
-    if isinstance(translation, str) and translation.strip():
-        return "帖子中文译文（FxEmbed）", translation.strip()
-    original = post.get("text")
-    if isinstance(original, str) and original.strip():
-        label = "帖子正文" if post.get("lang", "") in ("zh", "zh-cn", "zh-tw") else "帖子原文（暂无中文译文）"
-        return label, original.strip()
-    return "帖子正文", "暂未取得帖子正文。"
+BEIJING = timezone(timedelta(hours=8))
+MAX_PAGES = 8
+POSTS_PER_NOTIFICATION = 8
 
 
 def contains_reset(tweet: dict) -> bool:
     return "reset" in tweet.get("summary", "").lower()
 
 
-def format_time(pub_date: str) -> str:
-    if not pub_date:
-        return "未知时间"
+def read_timeline_page(cursor: str | None) -> dict:
+    params = {"count": 20, "with_replies": 1}
+    if cursor:
+        params["cursor"] = cursor
+    for attempt in range(2):
+        try:
+            result = requests.get(
+                f"{FX_API}/profile/id:{TIBO_ID}/statuses", params=params,
+                headers=HEADERS, timeout=15,
+            )
+            result.raise_for_status()
+            page = result.json()
+            if page.get("code") != 200 or not isinstance(page.get("results"), list):
+                raise ValueError("公开时间线响应格式异常")
+            return page
+        except (requests.RequestException, ValueError) as exc:
+            if attempt:
+                raise
+            print(f"[WARN] 时间线首次请求失败，重试一次：{exc}", flush=True)
+
+
+def activity_from_post(post: dict) -> dict | None:
+    author = post.get("author") or {}
+    reposted_by = post.get("reposted_by") or {}
+    status_id = post.get("id", "")
+    if not isinstance(status_id, str) or not status_id.isascii() or not status_id.isdecimal():
+        return None
+    if reposted_by.get("id") == TIBO_ID:
+        kind = "转发"
+        key = f"repost:{status_id}"
+    elif author.get("id") == TIBO_ID and not reposted_by:
+        kind = "引用" if post.get("quote") else "回复" if post.get("replying_to") else "发帖"
+        key = f"https://twitter.com/thsottiaux/status/{status_id}"
+    else:
+        return None
+    return {
+        "key": key, "id": status_id, "kind": kind, "author_id": author.get("id"),
+        "published": post["created_timestamp"],
+    }
+
+
+def read_timeline(previous_head: set[str]) -> tuple[dict, list, bool, dict]:
+    activities = {}
+    originals = {}
+    cursors = set()
+    cursor = None
+    head = []
+    for index in range(MAX_PAGES):
+        try:
+            page = read_timeline_page(cursor)
+        except (requests.RequestException, ValueError):
+            if not activities:
+                raise
+            print("[WARN] 时间线翻页失败，保留上一轮检查位置，稍后再补查。")
+            return activities, head, False, originals
+        current = set()
+        for post in page["results"]:
+            activity = activity_from_post(post)
+            if activity:
+                key = activity["key"]
+                current.add(key)
+                activities.setdefault(key, activity)
+                originals.setdefault(key, post.get("text") or "")
+        if index == 0:
+            head = sorted(current)
+        cursor = (page.get("cursor") or {}).get("bottom")
+        if not previous_head or current & previous_head or not cursor:
+            return activities, head, True, originals
+        if cursor in cursors:
+            break
+        cursors.add(cursor)
+    print("[WARN] 时间线尚未翻到上一轮，保留检查位置。")
+    return activities, head, False, originals
+
+
+def fetch_post_body(activity: dict, fallback: str) -> tuple[str, str, bool]:
+    status_id = activity["id"]
     try:
-        cst = parsedate_to_datetime(pub_date).astimezone(
-            timezone(timedelta(hours=8))
+        response = requests.get(
+            f"{FX_API}/status/{status_id}", params={"lang": "zh-cn"},
+            headers=HEADERS, timeout=8,
         )
-        return cst.strftime("%Y-%m-%d %H:%M") + " (北京时间)"
-    except Exception:
-        return pub_date
+        response.raise_for_status()
+        post = response.json()["status"]
+        if post["id"] != status_id or post["author"]["id"] != activity["author_id"]:
+            raise ValueError("帖子 ID 或作者不匹配")
+    except (requests.RequestException, KeyError, TypeError, ValueError) as exc:
+        print(f"[WARN] 帖子 {status_id} 的中文译文暂不可用：{type(exc).__name__}")
+        return "帖子原文", fallback or "暂未取得帖子正文。", contains_reset({"summary": fallback})
+
+    original = post.get("text") or fallback
+    mentions_reset = contains_reset({"summary": original})
+    translation = (post.get("translation") or {}).get("text")
+    if isinstance(translation, str) and translation.strip():
+        return "帖子中文译文", translation.strip(), mentions_reset
+    label = "帖子正文" if (post.get("lang") or "").startswith("zh") else "帖子原文（暂无中文译文）"
+    return label, original or "此帖没有可显示的文字。", mentions_reset
+
+
+def format_notification(batch: list[dict], originals: dict) -> str:
+    sections = []
+    for activity in batch:
+        status_id = activity["id"]
+        kind = activity["kind"]
+        label, body, mentions_reset = fetch_post_body(activity, originals.get(activity["key"], ""))
+        published = datetime.fromtimestamp(activity["published"], BEIJING).strftime("%Y-%m-%d %H:%M")
+        time_label = "原帖时间" if kind == "转发" else "发布时间"
+        hint = " · 提到 reset" if mentions_reset else ""
+        link = f"https://x.com/i/status/{status_id}"
+        sections.append(
+            f"**{kind}{hint}** · {time_label} {published}（北京时间）\n\n"
+            f"{label}\n\n{escape(body, quote=False)}\n\n[原帖]({link})"
+        )
+    return "\n\n---\n\n".join(sections) + "\n\n数据和译文来源：[FxEmbed](https://fxembed.com/)"
 
 
 def main() -> None:
     load_dotenv()
-
-    feishu_webhook = os.getenv("FEISHU_WEBHOOK_URL", "")
     serverchan_key = os.getenv("SERVERCHAN_KEY", "")
+    feishu_webhook = os.getenv("FEISHU_WEBHOOK_URL", "")
+    if not serverchan_key and not feishu_webhook:
+        raise RuntimeError("至少配置 SERVERCHAN_KEY 或 FEISHU_WEBHOOK_URL")
 
-    if not feishu_webhook and not serverchan_key:
-        raise RuntimeError("至少配置 FEISHU_WEBHOOK_URL 或 SERVERCHAN_KEY")
+    old = SENT_FILE.read_text(encoding="utf-8") if SENT_FILE.exists() else "{}"
+    state = json.loads(old)
+    seen = set(state.get("sent_ids", []))
+    timeline = state.get("timeline")
+    activities, head, complete, originals = read_timeline(set(timeline["head"]) if timeline else set())
+    print(f"读取到 Tibo 的公开动态 {len(activities)} 条")
+    if timeline is None:
+        authored = [int(item["id"]) for item in activities.values() if item["kind"] != "转发"]
+        if not authored:
+            raise RuntimeError("时间线中没有可建立起点的 Tibo 帖子")
+        timeline = {"head": head, "start_id": str(max(authored)), "pending": []}
+        seen.update(activities)
+        print("已记录当前时间线为起点，已有历史动态不会补发。")
 
-    print("[1/4] 读取 Tibo 的 Codex 重置公告（tokenusage.dev）...")
-    tweets = fetch_reset_announcements()
-    print(f"  拉到 {len(tweets)} 条")
-    print("  帖子 IDs: " + ", ".join(tweet["status_id"] for tweet in tweets))
-
-    sent_ids = load_sent(str(SENT_FILE))
-    if RESET_FEED_BASELINE not in sent_ids and tweets:
-        # 首次启动保留最近 24 小时内的一条公告，避免批量推送历史记录。
-        latest = tweets[0]
-        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-        history = tweets[1:] if latest["posted_at"] >= cutoff else tweets
-        sent_ids.update(tweet["id"] for tweet in history)
-        sent_ids.add(RESET_FEED_BASELINE)
-        print(f"  首次读取，跳过 {len(history)} 条历史公告")
-    new_tweets = filter_new(tweets, sent_ids)
-    print(f"[2/4] 去重后新帖子 {len(new_tweets)} 条")
-
-    pushed = 0
-    print("[3/4] 检查 reset 并推送...")
-    for tweet in new_tweets:
-        should_push = contains_reset(tweet)
+    pending = timeline["pending"]
+    queued = {activity["key"] for activity in pending}
+    start_id = int(timeline["start_id"])
+    new = [
+        activity for activity in activities.values()
+        if activity["key"] not in seen and activity["key"] not in queued
+        and (activity["kind"] == "转发" or int(activity["id"]) > start_id)
+    ]
+    pending.extend(sorted(new, key=lambda activity: activity["published"]))
+    print(f"新发现 {len(new)} 条，待发 {len(pending)} 条")
+    if complete and head:
+        timeline["head"] = head
+    if pending:
+        batch = pending[:POSTS_PER_NOTIFICATION]
+        content = format_notification(batch, originals)
+        title = f"Tibo 的 X 动态（{len(batch)} 条）"
         delivered = False
-
-        if should_push:
-            title = "Tibo Codex Reset 信号"
-            body_label, post_body = fetch_post_body(tweet["status_id"])
-            content = (
-                f"发布时间：{format_time(tweet.get('published', ''))}\n\n"
-                f"{body_label}\n\n{post_body}\n\n"
-                f"{tweet['summary']}\n\n数据来源：{RESET_FEED_SOURCE}"
-            )
-            if feishu_webhook:
-                ok = feishu_push(feishu_webhook, title, content, tweet["link"])
-                delivered = delivered or ok
-                print(f"  飞书推送 {tweet['status_id']}: {'OK' if ok else 'FAIL'}")
-            if serverchan_key:
-                ok = wechat_push(serverchan_key, title, content, tweet["link"])
-                delivered = delivered or ok
-                print(f"  微信推送 {tweet['status_id']}: {'OK' if ok else 'FAIL'}")
-            if delivered:
-                pushed += 1
-            else:
-                print(f"  [WARN] {tweet['status_id']} 推送失败，下次继续重试")
+        if serverchan_key:
+            delivered = wechat_push(serverchan_key, title, content)
+            print(f"微信推送 {len(batch)} 条：{'OK' if delivered else 'FAIL'}")
+        if feishu_webhook:
+            feishu_delivered = feishu_push(feishu_webhook, title, content)
+            delivered = delivered or feishu_delivered
+        if delivered:
+            seen.update(activity["key"] for activity in batch)
+            del pending[:len(batch)]
         else:
-            print(f"  跳过 {tweet['status_id']}: 未命中 reset")
+            print("[WARN] 推送失败，待发动态保留给下一轮。")
 
-        if not should_push or delivered:
-            sent_ids.add(tweet["id"])
-
-    print("[4/4] 保存去重记录...")
-    save_sent(str(SENT_FILE), sent_ids)
-    print(f"[完成] 推送 {pushed} 条，共处理 {len(new_tweets)} 条新帖子")
+    state["sent_ids"] = sorted(seen)
+    state["timeline"] = timeline
+    updated = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    if updated != old:
+        SENT_FILE.write_text(updated, encoding="utf-8")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        print("[ERROR] 运行失败，完整 traceback 如下：", file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
-        sys.exit(1)
+    main()
