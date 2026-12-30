@@ -421,36 +421,15 @@
   "timeline": {
     "head": [
       "https://twitter.com/thsottiaux/status/2136950463580999714",
-      "https://twitter.com/thsottiaux/status/2136995622184190262",
-      "https://twitter.com/thsottiaux/status/2136995636528726368",
       "https://twitter.com/thsottiaux/status/2136995950824673692",
-      "https://twitter.com/thsottiaux/status/2136996318010884315",
-      "https://twitter.com/thsottiaux/status/2137031908076986797",
       "https://twitter.com/thsottiaux/status/2137032230476333092",
       "https://twitter.com/thsottiaux/status/2137338978378641753",
       "https://twitter.com/thsottiaux/status/2137685978311720999",
-      "https://twitter.com/thsottiaux/status/2137714741552595054",
-      "https://twitter.com/thsottiaux/status/2137716780995125550",
-      "https://twitter.com/thsottiaux/status/2137718503365054966",
       "https://twitter.com/thsottiaux/status/2137980066672112019",
-      "https://twitter.com/thsottiaux/status/2138024890246799435",
       "https://twitter.com/thsottiaux/status/2138064766333804799",
-      "https://twitter.com/thsottiaux/status/2138086935554113935",
-      "https://twitter.com/thsottiaux/status/2138087855608275015",
-      "https://twitter.com/thsottiaux/status/2138183421675569180",
-      "https://twitter.com/thsottiaux/status/2138184585750180332",
-      "https://twitter.com/thsottiaux/status/2138187410047631381",
-      "repost:2137619257206976604"
+      "https://twitter.com/thsottiaux/status/2138086935554113935"
     ],
     "start_id": "2138187410047631381",
-    "pending": [
-      {
-        "key": "https://twitter.com/thsottiaux/status/2138086935554113935",
-        "id": "2138086935554113935",
-        "kind": "引用",
-        "author_id": "1953337039510003712",
-        "published": 1798594623
-      }
-    ]
+    "pending": []
   }
 }
