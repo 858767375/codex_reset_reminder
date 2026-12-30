@@ -18,6 +18,7 @@ from wechat_pusher import push as wechat_push
 
 TIBO_ID = "1953337039510003712"
 FX_API = "https://api.fxtwitter.com/2"
+PUBLIC_TIMELINE_BACKUP = "https://codex-reset.com/api/feed"
 HEADERS = {"User-Agent": "codex_reset_reminder/1.0 (+https://github.com/858767375/codex_reset_reminder)"}
 SENT_FILE = Path(__file__).parent / "sent_tweets.json"
 BEIJING = timezone(timedelta(hours=8))
@@ -30,13 +31,13 @@ def contains_reset(tweet: dict) -> bool:
 
 
 def read_timeline_page(cursor: str | None) -> dict:
-    params = {"count": 20, "with_replies": 1}
+    params = {"count": 100, "with_replies": 1}
     if cursor:
         params["cursor"] = cursor
-    for attempt in range(2):
+    for handle in ("thsottiaux", f"id:{TIBO_ID}"):
         try:
             result = requests.get(
-                f"{FX_API}/profile/id:{TIBO_ID}/statuses", params=params,
+                f"{FX_API}/profile/{handle}/statuses", params=params,
                 headers=HEADERS, timeout=15,
             )
             result.raise_for_status()
@@ -45,9 +46,35 @@ def read_timeline_page(cursor: str | None) -> dict:
                 raise ValueError("公开时间线响应格式异常")
             return page
         except (requests.RequestException, ValueError) as exc:
-            if attempt:
+            if handle != "thsottiaux":
                 raise
             print(f"[WARN] 时间线首次请求失败，重试一次：{exc}", flush=True)
+
+
+def read_backup_timeline() -> tuple[dict, list, bool, dict]:
+    response = requests.get(PUBLIC_TIMELINE_BACKUP, headers=HEADERS, timeout=15)
+    response.raise_for_status()
+    feed = response.json()
+    if feed.get("stale") or feed.get("source_scope") != "timeline":
+        raise ValueError("备用时间线没有可用的近期数据")
+    activities = {}
+    originals = {}
+    for item in feed["tweets"] + feed["radar_context"]:
+        status_id = item.get("id", "")
+        url = f"https://x.com/thsottiaux/status/{status_id}"
+        if not isinstance(status_id, str) or not status_id.isascii() or not status_id.isdecimal() or item.get("url") != url:
+            continue
+        key = f"https://twitter.com/thsottiaux/status/{status_id}"
+        activities[key] = {
+            "key": key, "id": status_id, "kind": "回复" if item.get("is_reply") else "公开动态",
+            "author_id": TIBO_ID, "published": int(datetime.fromisoformat(item["at"]).timestamp()),
+            "source": "codex-reset.com",
+        }
+        originals[key] = item.get("text") or ""
+    if not activities:
+        raise ValueError("备用时间线没有返回 Tibo 的公开动态")
+    print("[WARN] 使用 Codex Reset 备用数据，覆盖有限，保留主时间线检查位置。")
+    return activities, [], False, originals
 
 
 def activity_from_post(post: dict) -> dict | None:
@@ -81,7 +108,7 @@ def read_timeline(previous_head: set[str]) -> tuple[dict, list, bool, dict]:
             page = read_timeline_page(cursor)
         except (requests.RequestException, ValueError):
             if not activities:
-                raise
+                return read_backup_timeline()
             print("[WARN] 时间线翻页失败，保留上一轮检查位置，稍后再补查。")
             return activities, head, False, originals
         current = set()
@@ -142,7 +169,10 @@ def format_notification(batch: list[dict], originals: dict) -> str:
             f"**{kind}{hint}** · {time_label} {published}（北京时间）\n\n"
             f"{label}\n\n{escape(body, quote=False)}\n\n[原帖]({link})"
         )
-    return "\n\n---\n\n".join(sections) + "\n\n数据和译文来源：[FxEmbed](https://fxembed.com/)"
+    sources = "[FxEmbed](https://fxembed.com/)"
+    if any(activity.get("source") == "codex-reset.com" for activity in batch):
+        sources += "、[Codex Reset](https://codex-reset.com/)"
+    return "\n\n---\n\n".join(sections) + f"\n\n数据和译文来源：{sources}"
 
 
 def main() -> None:
@@ -165,6 +195,9 @@ def main() -> None:
         timeline = {"head": head, "start_id": str(max(authored)), "pending": []}
         seen.update(activities)
         print("已记录当前时间线为起点，已有历史动态不会补发。")
+    elif not timeline["head"] and head:
+        # 备用数据没有转发记录。首次读到主时间线时，建立转发的去重起点。
+        seen.update(activity["key"] for activity in activities.values() if activity["kind"] == "转发")
 
     pending = timeline["pending"]
     queued = {activity["key"] for activity in pending}
