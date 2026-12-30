@@ -420,6 +420,14 @@
   "timeline": {
     "head": [],
     "start_id": "2138187410047631381",
-    "pending": []
+    "pending": [
+      {
+        "key": "https://twitter.com/thsottiaux/status/2138187410047631381",
+        "id": "2138187410047631381",
+        "kind": "回复",
+        "author_id": "1953337039510003712",
+        "published": 1798618578
+      }
+    ]
   }
 }
